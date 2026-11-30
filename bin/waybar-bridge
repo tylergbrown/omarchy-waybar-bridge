@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""waybar-bridge: move a Waybar config onto the Omarchy 4 bar.
+
+Commands
+  scan     [--config F] [--bar N]                 show every Waybar module and how it converts
+  convert  [--config F] [--bar N] [--only a,b] [--native] [--center SECTION] [--dry-run] [--yes]
+                                                  write converted modules into ~/.config/omarchy/shell.json
+  list                                            show Waybar Bridge entries on the bar
+  remove   [names...] [--all]                     take bridge entries off the bar
+  revert                                          restore shell.json from the newest backup
+  export   <module> [--config F] [--prefix P] [--out DIR]
+                                                  turn one Waybar module into its own standalone plugin repo
+  signal   <N>                                    refresh modules with "signal": N (pkill -RTMIN+N waybar)
+  doctor                                          check that the plugin, helper and shell are ready
+"""
+import argparse, copy, datetime, json, os, re, shlex, shutil, subprocess, sys
+from pathlib import Path
+
+PLUGIN_ID = "tb.waybar-bridge"
+HERE = Path(__file__).resolve().parent.parent
+HOME = Path.home()
+SHELL_JSON = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "omarchy" / "shell.json"
+STATE = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "omarchy" / "waybar-bridge"
+BACKUPS = STATE / "backups"
+RUNDIR = Path(os.environ.get("XDG_RUNTIME_DIR") or (HOME / ".cache")) / "waybar-bridge"
+WAYBAR_PATHS = ["~/.config/waybar/config.jsonc", "~/.config/waybar/config", "~/.config/waybar/config.json"]
+
+def tilde(p):
+    p = str(p)
+    h = str(HOME)
+    return "~" + p[len(h):] if p == h or p.startswith(h + "/") else p
+
+HELPER = tilde(HERE / "bin" / "wb-builtin")
+SELF = tilde(HERE / "bin" / "waybar-bridge")
+
+# ---------- JSONC ----------
+def strip_jsonc(s):
+    out, i, n, in_str, esc = [], 0, len(s), False, False
+    while i < n:
+        c = s[i]
+        if in_str:
+            out.append(c)
+            if esc: esc = False
+            elif c == "\\": esc = True
+            elif c == '"': in_str = False
+            i += 1; continue
+        if c == '"': in_str = True; out.append(c); i += 1; continue
+        if s.startswith("//", i):
+            j = s.find("\n", i); i = n if j < 0 else j; continue
+        if s.startswith("/*", i):
+            j = s.find("*/", i + 2); i = n if j < 0 else j + 2; continue
+        out.append(c); i += 1
+    t = "".join(out)
+    return re.sub(r",(\s*[}\]])", r"\1", t)
+
+def load_jsonc(path):
+    return json.loads(strip_jsonc(Path(path).expanduser().read_text()))
+
+def find_config(arg):
+    if arg:
+        p = Path(arg).expanduser()
+        if not p.exists(): sys.exit(f"waybar-bridge: no Waybar config at {p}")
+        return p
+    for c in WAYBAR_PATHS:
+        p = Path(c).expanduser()
+        if p.exists(): return p
+    sys.exit("waybar-bridge: no Waybar config found (tried " + ", ".join(WAYBAR_PATHS) + "); pass --config")
+
+def load_bar(path, index):
+    data = load_jsonc(path)
+    bars = data if isinstance(data, list) else [data]
+    if index >= len(bars): sys.exit(f"waybar-bridge: config has {len(bars)} bar(s); --bar {index} is out of range")
+    bar = dict(bars[index])
+    inc = bar.get("include", [])
+    for f in ([inc] if isinstance(inc, str) else inc):
+        fp = Path(os.path.expandvars(f)).expanduser()
+        if not fp.is_absolute(): fp = Path(path).parent / fp
+        try:
+            extra = load_jsonc(fp)
+            for k, v in (extra if isinstance(extra, dict) else {}).items(): bar.setdefault(k, v)
+        except Exception as e:
+            print(f"warning: include {fp} skipped ({e})", file=sys.stderr)
+    return bar
+
+# ---------- conversion ----------
+NATIVE_ALWAYS = {
+    "hyprland/workspaces": "omarchy.workspaces", "sway/workspaces": "omarchy.workspaces",
+    "niri/workspaces": "omarchy.workspaces", "wlr/workspaces": "omarchy.workspaces",
+    "tray": "omarchy.tray", "hyprland/window": "omarchy.active-window", "sway/window": "omarchy.active-window",
+    "hyprland/language": "omarchy.keyboard-layout", "sway/language": "omarchy.keyboard-layout",
+    "keyboard-state": "omarchy.keyboard-layout", "mpris": "omarchy.media", "bluetooth": "omarchy.bluetooth",
+    "idle_inhibitor": "omarchy.indicators", "privacy": "omarchy.indicators",
+}
+NATIVE_OPTIONAL = {
+    "clock": "omarchy.clock", "network": "omarchy.network", "pulseaudio": "omarchy.audio",
+    "wireplumber": "omarchy.audio", "battery": "omarchy.battery", "upower": "omarchy.battery",
+}
+BUILTIN = {  # waybar type -> (helper args, default format, default interval)
+    "cpu": (["cpu"], "{usage}%", 10), "memory": (["memory"], "{}%", 30), "disk": (["disk"], "{}%", 30),
+    "temperature": (["temperature"], "{temperatureC}°C", 10), "battery": (["battery"], "{capacity}%", 60),
+    "upower": (["battery"], "{capacity}%", 60), "load": (["load"], "{load1}", 10),
+    "backlight": (["backlight"], "{percent}%", 2), "network": (["network"], "{ifname}", 30),
+    "pulseaudio": (["volume"], "{volume}%", 2), "wireplumber": (["volume"], "{volume}%", 2),
+    "clock": (["clock"], "{}", 60), "uptime": (["uptime"], "{}", 60),
+}
+SIGNAL_RX = re.compile(r"(?:pkill|killall)\s+-(?:SIG)?RTMIN\+(\d+)\s+waybar|kill\s+-(?:SIG)?RTMIN\+(\d+)\s+\$\(pidof waybar\)")
+
+def rewrite_signals(cmd):
+    if not isinstance(cmd, str): return cmd
+    return SIGNAL_RX.sub(lambda m: f"{SELF} signal {m.group(1) or m.group(2)}", cmd)
+
+def clock_parts(fmt):
+    """'  {:%H:%M}' -> ('  {}', '%H:%M'); Waybar default is {:%H:%M}."""
+    if fmt is None: return "{}", "%H:%M"
+    m = re.search(r"\{:([^}]*)\}", fmt)
+    if not m:
+        return fmt, "%H:%M"
+    sf = m.group(1).replace("%OH", "%H").replace("%OM", "%M")
+    return fmt[:m.start()] + "{}" + fmt[m.end():], sf
+
+def convert_module(name, cfg, native=False):
+    """Return (entry or None, how, notes)."""
+    cfg = cfg or {}
+    mtype = name.split("#", 1)[0]
+    notes = []
+    if mtype in NATIVE_ALWAYS:
+        return {"id": NATIVE_ALWAYS[mtype]}, "native", notes
+    if native and mtype in NATIVE_OPTIONAL:
+        e = {"id": NATIVE_OPTIONAL[mtype]}
+        if mtype == "clock": notes.append("clock format kept by Omarchy's own clock (set it with: omarchy bar set omarchy.clock format …)")
+        return e, "native", notes
+    if mtype.startswith("group/"):
+        return None, "group", ["groups are flattened: their modules are converted one by one"]
+    e = {"id": PLUGIN_ID, "name": name, "bridgeSource": "waybar"}
+    if mtype.startswith("custom/") or mtype == "custom" or mtype.startswith("script"):
+        if "exec" not in cfg:
+            if "format" in cfg:
+                e["command"] = "echo"; e["interval"] = 0
+                e["format"] = cfg["format"].replace("{}", "")
+                notes.append("static label (no exec)")
+            else:
+                return None, "skip", ["custom module without exec or format"]
+        else:
+            e["command"] = rewrite_signals(cfg["exec"])
+            iv = cfg.get("interval")
+            if iv is None: e["interval"] = -1; notes.append("no interval: runs continuously, one line per update (Waybar default)")
+            elif iv == "once": e["interval"] = 0
+            else: e["interval"] = int(iv)
+        if cfg.get("return-type"): e["returnType"] = cfg["return-type"]
+        if "exec-if" in cfg: e["execIf"] = cfg["exec-if"]
+        if "restart-interval" in cfg: e["restartInterval"] = cfg["restart-interval"]
+    elif mtype in BUILTIN:
+        args, dfmt, div = BUILTIN[mtype]
+        args = list(args)
+        fmt = cfg.get("format", dfmt)
+        if mtype == "clock":
+            fmt, sf = clock_parts(cfg.get("format"))
+            args.append(sf)
+            if cfg.get("format-alt"):
+                afmt, asf = clock_parts(cfg["format-alt"])
+                args += ["--alt", asf]
+                e["formatAlt"] = afmt.replace("{}", "{alt_text}")
+            if cfg.get("timezone"): args += ["--tz", cfg["timezone"]]
+            if "tooltip-format" in cfg: notes.append("clock tooltip-format (calendar markup) replaced by a plain date tooltip")
+        elif mtype == "disk" and cfg.get("path"): args.append(cfg["path"])
+        elif mtype == "temperature":
+            if cfg.get("hwmon-path"): args.append(cfg["hwmon-path"] if isinstance(cfg["hwmon-path"], str) else cfg["hwmon-path"][0])
+            elif cfg.get("thermal-zone") is not None: args.append(str(cfg["thermal-zone"]))
+            if cfg.get("critical-threshold"): e["states"] = {"critical": cfg["critical-threshold"]}
+        elif mtype == "battery" and cfg.get("bat"): args.append(cfg["bat"])
+        elif mtype == "network" and cfg.get("interface"): args.append(cfg["interface"])
+        e["command"] = " ".join([HELPER] + [shlex.quote(a) for a in args])
+        e["interval"] = int(cfg.get("interval", div)) if cfg.get("interval") != "once" else 0
+        e["format"] = fmt
+        if mtype in ("network",): notes.append("network shows state via helper; use --native for Omarchy's network panel")
+        if mtype in ("pulseaudio", "wireplumber"): notes.append("volume polled every 2 s via wpctl; use --native for Omarchy's audio panel")
+    else:
+        return None, "unsupported", [f"no bridge for Waybar module type '{mtype}' yet"]
+    # shared Waybar keys
+    if "format" in cfg and "format" not in e: e["format"] = cfg["format"]
+    if "format-alt" in cfg and "formatAlt" not in e: e["formatAlt"] = cfg["format-alt"]
+    if "format-icons" in cfg: e["formatIcons"] = cfg["format-icons"]
+    if "states" in cfg: e["states"] = cfg["states"]
+    formats = {k[len("format-"):]: v for k, v in cfg.items()
+               if k.startswith("format-") and k not in ("format-alt", "format-icons") and isinstance(v, str)}
+    if formats: e["formats"] = formats
+    if cfg.get("tooltip") is False: e["tooltip"] = False
+    if "tooltip-format" in cfg and mtype != "clock": e["tooltipFormat"] = re.sub(r"<[^>]+>", "", cfg["tooltip-format"])
+    if "max-length" in cfg: e["maxLength"] = int(cfg["max-length"])
+    for wk, ok in (("on-click", "onClick"), ("on-click-right", "onRightClick"), ("on-click-middle", "onMiddleClick"),
+                   ("on-scroll-up", "onScrollUp"), ("on-scroll-down", "onScrollDown")):
+        if wk in cfg and cfg[wk] not in ("mode", "tz_up", "tz_down", "shift_up", "shift_down"):
+            e[ok] = rewrite_signals(cfg[wk])
+    if "signal" in cfg: e["signal"] = int(cfg["signal"])
+    if cfg.get("hide-empty-text") is False: e["hideEmpty"] = False
+    dropped = [k for k in cfg if k in ("rotate", "smooth-scrolling-threshold", "on-update", "escape", "justify", "align", "min-length", "menu", "menu-file", "menu-actions", "actions", "calendar")]
+    if dropped: notes.append("not carried over: " + ", ".join(dropped))
+    return e, "bridge", notes
+
+def expand_modules(bar, names):
+    out = []
+    for n in names or []:
+        if n.startswith("group/") and isinstance(bar.get(n), dict):
+            out.extend(expand_modules(bar, bar[n].get("modules", [])))
+        else:
+            out.append(n)
+    return out
+
+def plan(bar, native=False, center="centerEnd", only=None):
+    rows = []
+    for wsec, osec in (("modules-left", "left"), ("modules-center", center), ("modules-right", "right")):
+        for name in expand_modules(bar, bar.get(wsec, [])):
+            if only and name not in only: continue
+            entry, how, notes = convert_module(name, bar.get(name, {}), native)
+            rows.append({"waybar": name, "section": osec, "entry": entry, "how": how, "notes": notes})
+    return rows
+
+# ---------- shell.json ----------
+def read_shell():
+    if SHELL_JSON.exists(): return json.loads(SHELL_JSON.read_text())
+    try:
+        o = subprocess.run(["omarchy-shell", "shell", "listShellConfig"], capture_output=True, text=True, timeout=10).stdout
+        return json.loads(o)
+    except Exception:
+        sys.exit("waybar-bridge: no ~/.config/omarchy/shell.json and the shell did not answer listShellConfig")
+
+def backup():
+    BACKUPS.mkdir(parents=True, exist_ok=True)
+    if not SHELL_JSON.exists(): return None
+    dst = BACKUPS / ("shell-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
+    shutil.copy2(SHELL_JSON, dst)
+    return dst
+
+def write_shell(cfg):
+    SHELL_JSON.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SHELL_JSON.with_suffix(".json.wbtmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, SHELL_JSON)
+    subprocess.run(["omarchy-shell", "-q", "shell", "reloadConfig"], capture_output=True)
+
+def layout(cfg):
+    return cfg.setdefault("bar", {}).setdefault("layout", {})
+
+def present_ids(cfg):
+    return {e.get("id") if isinstance(e, dict) else e for sec in layout(cfg).values() for e in sec}
+
+def is_bridge(e):
+    return isinstance(e, dict) and e.get("id") == PLUGIN_ID
+
+def ensure_signals(rows):
+    for r in rows:
+        e = r["entry"] or {}
+        if e.get("signal"):
+            RUNDIR.mkdir(parents=True, exist_ok=True)
+            (RUNDIR / f"signal-{e['signal']}").touch()
+
+# ---------- commands ----------
+def cmd_scan(a):
+    path = find_config(a.config); bar = load_bar(path, a.bar)
+    rows = plan(bar, a.native, a.center)
+    print(f"Waybar config: {tilde(path)}  (bar {a.bar})")
+    w = max([len(r["waybar"]) for r in rows] + [6])
+    for r in rows:
+        tgt = r["entry"]["id"] if r["entry"] else "-"
+        print(f"  {r['waybar']:<{w}}  {r['how']:<11} {r['section']:<11} {tgt}")
+        for n in r["notes"]: print(f"  {'':<{w}}  · {n}")
+    c = {}
+    for r in rows: c[r["how"]] = c.get(r["how"], 0) + 1
+    print("summary: " + ", ".join(f"{v} {k}" for k, v in sorted(c.items())))
+
+def cmd_convert(a):
+    path = find_config(a.config); bar = load_bar(path, a.bar)
+    only = set(a.only.split(",")) if a.only else None
+    rows = plan(bar, a.native, a.center, only)
+    cfg = read_shell(); new = copy.deepcopy(cfg); lay = layout(new)
+    names = {r["waybar"] for r in rows}
+    for sec in list(lay):  # idempotent: drop earlier conversions of the same modules
+        lay[sec] = [e for e in lay[sec] if not (is_bridge(e) and e.get("name") in names)]
+    have = present_ids(new)
+    added, skipped = [], []
+    for r in rows:
+        e = r["entry"]
+        if not e: skipped.append((r["waybar"], r["how"], "; ".join(r["notes"]))); continue
+        if e["id"] != PLUGIN_ID and e["id"] in have:
+            skipped.append((r["waybar"], "already", f"{e['id']} is already on the bar")); continue
+        lay.setdefault(r["section"], []).append(e); have.add(e["id"]); added.append((r["waybar"], r["section"], e["id"]))
+    print(f"From {tilde(path)}:")
+    for n, s, i in added: print(f"  + {n} -> {s} ({i})")
+    for n, h, why in skipped: print(f"  - {n}: {h}" + (f" ({why})" if why else ""))
+    if a.dry_run:
+        print("\n--dry-run: shell.json not changed. Entries that would be written:")
+        print(json.dumps([r["entry"] for r in rows if r["entry"]], indent=2, ensure_ascii=False)); return
+    if not added: print("nothing to add"); return
+    if not a.yes and sys.stdin.isatty():
+        if input(f"Write {len(added)} entries to {tilde(SHELL_JSON)}? A backup is kept. [y/N] ").strip().lower() != "y":
+            print("cancelled"); return
+    b = backup(); ensure_signals(rows); write_shell(new)
+    print(f"wrote {tilde(SHELL_JSON)}" + (f" (backup {tilde(b)})" if b else "") + "; undo with: waybar-bridge revert")
+
+def cmd_list(a):
+    cfg = read_shell(); n = 0
+    for sec, entries in layout(cfg).items():
+        for i, e in enumerate(entries):
+            if is_bridge(e):
+                n += 1; print(f"  {sec}[{i}]  {e.get('name','?'):<22} every {e.get('interval','?')}s  {e.get('command','')}")
+    if not n: print("no Waybar Bridge entries on the bar")
+
+def cmd_remove(a):
+    cfg = read_shell(); new = copy.deepcopy(cfg); n = 0
+    for sec in layout(new):
+        keep = []
+        for e in layout(new)[sec]:
+            if is_bridge(e) and (a.all or e.get("name") in a.names): n += 1; continue
+            keep.append(e)
+        layout(new)[sec] = keep
+    if not a.all and not a.names: sys.exit("waybar-bridge remove: name modules or pass --all")
+    if not n: print("nothing matched"); return
+    b = backup(); write_shell(new); print(f"removed {n} entr{'y' if n == 1 else 'ies'} (backup {tilde(b)})")
+
+def cmd_revert(a):
+    bs = sorted(BACKUPS.glob("shell-*.json")) if BACKUPS.exists() else []
+    if not bs: sys.exit("waybar-bridge: no backups yet")
+    last = bs[-1]
+    SHELL_JSON.write_text(last.read_text()); subprocess.run(["omarchy-shell", "-q", "shell", "reloadConfig"], capture_output=True)
+    last.rename(last.with_suffix(".restored"))
+    print(f"restored {tilde(SHELL_JSON)} from {tilde(last)}")
+
+def slug(s):
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "module"
+
+def cmd_export(a):
+    path = find_config(a.config); bar = load_bar(path, a.bar)
+    if a.module not in bar and a.module.split("#")[0] not in BUILTIN:
+        sys.exit(f"waybar-bridge: module {a.module} is not defined in {tilde(path)}")
+    entry, how, notes = convert_module(a.module, bar.get(a.module, {}))
+    if how != "bridge": sys.exit(f"waybar-bridge: {a.module} maps to {how} ({'; '.join(notes)}); nothing to export")
+    if a.prefix.startswith("omarchy"): sys.exit("waybar-bridge: the omarchy. id prefix is reserved")
+    pid = f"{a.prefix}.{slug(a.module.replace('custom/', ''))}"
+    out = Path(a.out or f"./{pid}").expanduser()
+    if out.exists() and any(out.iterdir()): sys.exit(f"waybar-bridge: {out} exists and is not empty")
+    (out / "bin").mkdir(parents=True, exist_ok=True)
+    for f in ("Widget.qml", "Bridge.js", "LICENSE"): shutil.copy2(HERE / f, out / f)
+    shutil.copy2(HERE / "bin" / "wb-builtin", out / "bin" / "wb-builtin")
+    defaults = {k: v for k, v in entry.items() if k not in ("id", "bridgeSource")}
+    if isinstance(defaults.get("command"), str):
+        defaults["command"] = defaults["command"].replace(HELPER, f"~/.config/omarchy/plugins/{pid}/bin/wb-builtin")
+    (out / "Defaults.js").write_text(".pragma library\n// Baked-in settings from Waybar module " + a.module +
+        "; any key set on the bar entry wins.\nvar values = " + json.dumps(defaults, indent=2, ensure_ascii=False) + "\n")
+    title = a.module.split("/")[-1].replace("-", " ").title()
+    manifest = {"schemaVersion": 1, "id": pid, "name": title, "version": "0.1.0", "author": a.author, "license": "MIT",
+                "description": f"Waybar module {a.module}, exported by Waybar Bridge.", "kinds": ["bar-widget"],
+                "entryPoints": {"barWidget": "Widget.qml"},
+                "barWidget": {"displayName": title, "description": f"Converted from Waybar {a.module}", "category": "System",
+                              "allowMultiple": False, "defaultSection": "right"}}
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    (out / "README.md").write_text(f"# {title}\n\nWaybar module `{a.module}` as a standalone Omarchy 4 bar widget, exported by Waybar Bridge.\n\n"
+        f"```bash\nomarchy plugin add <this-repo-git-url> --enable\n```\n\nSettings baked in (`Defaults.js`):\n\n```json\n{json.dumps(defaults, indent=2, ensure_ascii=False)}\n```\n\nMIT licensed.\n")
+    subprocess.run(["git", "init", "-q", str(out)]); subprocess.run(["git", "-C", str(out), "add", "-A"])
+    subprocess.run(["git", "-C", str(out), "-c", "user.name=" + a.author, "-c", "user.email=waybar-bridge@localhost", "commit", "-qm", f"Export {a.module} from Waybar"])
+    print(f"exported {a.module} -> {tilde(out)} (id {pid})")
+    for n in notes: print("  · " + n)
+    print(f"test: cp -r {tilde(out)} ~/.config/omarchy/plugins/{pid} && omarchy-shell shell rescanPlugins && omarchy plugin enable {pid}")
+
+def cmd_signal(a):
+    RUNDIR.mkdir(parents=True, exist_ok=True)
+    (RUNDIR / f"signal-{a.n}").write_text(datetime.datetime.now().isoformat() + "\n")
+
+def cmd_doctor(a):
+    ok = True
+    def chk(label, cond, hint=""):
+        nonlocal ok
+        print(("  ok   " if cond else "  FAIL ") + label + ("" if cond else f"  -> {hint}")); ok &= bool(cond)
+    chk("plugin files", (HERE / "manifest.json").exists() and (HERE / "Widget.qml").exists())
+    inst = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "omarchy" / "plugins" / PLUGIN_ID
+    chk(f"installed at {tilde(inst)}", inst.exists(), f"omarchy plugin add <git-url> or copy this folder to {tilde(inst)}")
+    chk("helper runs", subprocess.run([str(HERE / "bin" / "wb-builtin"), "uptime"], capture_output=True).returncode == 0)
+    r = subprocess.run(["omarchy-shell", "shell", "ping"], capture_output=True, text=True)
+    chk("omarchy-shell answers", r.returncode == 0, "start the shell: omarchy-restart-shell")
+    try:
+        plugins = json.loads(subprocess.run(["omarchy-shell", "shell", "listPlugins"], capture_output=True, text=True).stdout)
+        found = PLUGIN_ID in json.dumps(plugins)
+    except Exception: found = False
+    chk("shell discovered tb.waybar-bridge", found, "omarchy-shell shell rescanPlugins")
+    p = None
+    for c in WAYBAR_PATHS:
+        if Path(c).expanduser().exists(): p = c; break
+    print("  info Waybar config: " + (p or "none found (pass --config)"))
+    sys.exit(0 if ok else 1)
+
+def main():
+    ap = argparse.ArgumentParser(prog="waybar-bridge", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    def common(p):
+        p.add_argument("--config"); p.add_argument("--bar", type=int, default=0)
+        p.add_argument("--native", action="store_true", help="prefer Omarchy's own widgets for clock, network, audio, battery")
+        p.add_argument("--center", default="centerEnd", choices=["centerBegin", "center", "centerEnd"])
+    p = sp.add_parser("scan"); common(p); p.set_defaults(f=cmd_scan)
+    p = sp.add_parser("convert"); common(p); p.add_argument("--only"); p.add_argument("--dry-run", action="store_true"); p.add_argument("--yes", "-y", action="store_true"); p.set_defaults(f=cmd_convert)
+    p = sp.add_parser("list"); p.set_defaults(f=cmd_list)
+    p = sp.add_parser("remove"); p.add_argument("names", nargs="*"); p.add_argument("--all", action="store_true"); p.set_defaults(f=cmd_remove)
+    p = sp.add_parser("revert"); p.set_defaults(f=cmd_revert)
+    p = sp.add_parser("export"); p.add_argument("module"); p.add_argument("--config"); p.add_argument("--bar", type=int, default=0)
+    p.add_argument("--prefix", default=os.environ.get("USER", "me")); p.add_argument("--out"); p.add_argument("--author", default=os.environ.get("USER", "me")); p.set_defaults(f=cmd_export)
+    p = sp.add_parser("signal"); p.add_argument("n", type=int); p.set_defaults(f=cmd_signal)
+    p = sp.add_parser("doctor"); p.set_defaults(f=cmd_doctor)
+    a = ap.parse_args(); a.f(a)
+
+if __name__ == "__main__":
+    main()

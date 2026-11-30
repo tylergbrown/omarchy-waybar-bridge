@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""wb-builtin: Waybar built-in module data as Waybar JSON, for Waybar Bridge.
+
+Usage: wb-builtin <module> [args]
+Modules: clock [strftime] [--alt strftime] [--tz Zone], cpu, memory, disk [path],
+         temperature [hwmon-path|zone], battery [BAT0], load, uptime,
+         backlight, network [iface], volume
+Every module prints one JSON line with "text" (Waybar's {} value: a bare number
+for percentage modules), "tooltip", "percentage" where it makes sense, and the
+same placeholder keys Waybar uses ({usage}, {used}, {capacity}, ...).
+"""
+import glob, json, os, re, shutil, subprocess, sys, time
+
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache"), "waybar-bridge")
+
+def out(d):
+    d.setdefault("text", "")
+    print(json.dumps(d, ensure_ascii=False))
+
+def gib(kib):
+    return round(kib / 1048576, 1)
+
+def clock(args):
+    fmt, alt, tz = "%H:%M", None, None
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--alt": alt = args[i + 1]; i += 2; continue
+        if args[i] == "--tz": tz = args[i + 1]; i += 2; continue
+        rest.append(args[i]); i += 1
+    if rest: fmt = rest[0]
+    if tz:
+        os.environ["TZ"] = tz; time.tzset()
+    now = time.localtime()
+    d = {"text": time.strftime(fmt, now), "tooltip": time.strftime("%A %d %B %Y", now)}
+    if alt: d["alt_text"] = time.strftime(alt, now)
+    out(d)
+
+def cpu(args):
+    with open("/proc/stat") as f:
+        vals = [int(x) for x in f.readline().split()[1:]]
+    idle, total = vals[3] + vals[4], sum(vals)
+    os.makedirs(RUN, exist_ok=True)
+    cache = os.path.join(RUN, "cpu.prev")
+    prev = None
+    try:
+        with open(cache) as f: prev = [int(x) for x in f.read().split()]
+    except Exception: pass
+    if not prev or total - prev[1] <= 0:
+        time.sleep(0.25)
+        with open("/proc/stat") as f:
+            v2 = [int(x) for x in f.readline().split()[1:]]
+        prev = [idle, total]; idle, total = v2[3] + v2[4], sum(v2)
+    with open(cache, "w") as f: f.write(f"{idle} {total}")
+    usage = round(100 * (1 - (idle - prev[0]) / max(1, total - prev[1])))
+    load = os.getloadavg()[0]
+    out({"text": f"{usage}", "percentage": usage, "usage": usage, "load": round(load, 2),
+         "tooltip": f"CPU {usage}% · load {load:.2f}"})
+
+def memory(args):
+    m = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":"); m[k] = int(v.split()[0])
+    total, avail = m["MemTotal"], m.get("MemAvailable", m["MemFree"])
+    used = total - avail
+    pct = round(100 * used / total)
+    st, sf = m.get("SwapTotal", 0), m.get("SwapFree", 0)
+    out({"text": f"{pct}", "percentage": pct, "used": gib(used), "total": gib(total), "avail": gib(avail),
+         "swapUsed": gib(st - sf), "swapTotal": gib(st), "swapPercentage": round(100 * (st - sf) / st) if st else 0,
+         "tooltip": f"{gib(used)} GiB used of {gib(total)} GiB"})
+
+def disk(args):
+    path = args[0] if args else "/"
+    u = shutil.disk_usage(path)
+    pu = round(100 * u.used / u.total)
+    g = lambda b: f"{b / 1073741824:.1f}G"
+    out({"text": f"{pu}", "percentage": pu, "percentage_used": pu, "percentage_free": 100 - pu,
+         "used": g(u.used), "free": g(u.free), "total": g(u.total), "path": path,
+         "tooltip": f"{g(u.used)} used of {g(u.total)} on {path}"})
+
+def temperature(args):
+    cands = [args[0]] if args else sorted(glob.glob("/sys/class/thermal/thermal_zone*/temp")) + sorted(glob.glob("/sys/class/hwmon/hwmon*/temp1_input"))
+    for p in cands:
+        if p.isdigit(): p = f"/sys/class/thermal/thermal_zone{p}/temp"
+        try:
+            c = int(open(p).read().strip()) / 1000
+            c = round(c)
+            out({"text": f"{c}", "temperatureC": c, "temperatureF": round(c * 9 / 5 + 32), "temperatureK": round(c + 273.15),
+                 "percentage": min(100, c), "tooltip": p})
+            return
+        except Exception:
+            continue
+    out({"text": "", "tooltip": "no temperature sensor", "class": "unavailable"})
+
+def battery(args):
+    names = [args[0]] if args else [os.path.basename(p) for p in sorted(glob.glob("/sys/class/power_supply/BAT*"))]
+    for n in names:
+        b = f"/sys/class/power_supply/{n}"
+        try:
+            cap = int(open(b + "/capacity").read())
+            status = open(b + "/status").read().strip()
+        except Exception:
+            continue
+        out({"text": f"{cap}", "capacity": cap, "percentage": cap, "status": status, "alt": status.lower(),
+             "class": status.lower(), "tooltip": f"{n}: {cap}% ({status})"})
+        return
+    out({"text": "", "tooltip": "no battery", "class": "unavailable"})
+
+def load(args):
+    a = os.getloadavg()
+    out({"text": f"{a[0]:.2f}", "load1": round(a[0], 2), "load5": round(a[1], 2), "load15": round(a[2], 2),
+         "percentage": min(100, round(100 * a[0] / (os.cpu_count() or 1))), "tooltip": "load %.2f %.2f %.2f" % a})
+
+def uptime(args):
+    s = int(float(open("/proc/uptime").read().split()[0]))
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    txt = (f"{d}d " if d else "") + f"{h}h {m}m"
+    out({"text": txt, "days": d, "hours": h, "minutes": m, "tooltip": f"up {txt}"})
+
+def backlight(args):
+    for b in sorted(glob.glob("/sys/class/backlight/*")):
+        try:
+            cur, mx = int(open(b + "/brightness").read()), int(open(b + "/max_brightness").read())
+            p = round(100 * cur / mx)
+            out({"text": f"{p}", "percent": p, "percentage": p, "tooltip": os.path.basename(b)}); return
+        except Exception: continue
+    out({"text": "", "tooltip": "no backlight", "class": "unavailable"})
+
+def network(args):
+    ifaces = [args[0]] if args else [i for i in sorted(os.listdir("/sys/class/net")) if i != "lo"]
+    for i in ifaces:
+        try:
+            if open(f"/sys/class/net/{i}/operstate").read().strip() != "up": continue
+        except Exception: continue
+        ip = ""
+        try:
+            o = subprocess.run(["ip", "-4", "-o", "addr", "show", i], capture_output=True, text=True).stdout
+            m = re.search(r"inet (\S+)", o); ip = m.group(1).split("/")[0] if m else ""
+        except Exception: pass
+        wifi = os.path.isdir(f"/sys/class/net/{i}/wireless")
+        essid = ""
+        if wifi:
+            try: essid = subprocess.run(["iwgetid", "-r", i], capture_output=True, text=True).stdout.strip()
+            except Exception: pass
+        alt = "wifi" if wifi else "ethernet"
+        out({"text": essid or ip or i, "ifname": i, "ipaddr": ip, "essid": essid, "alt": alt, "class": alt,
+             "tooltip": f"{i} {ip}".strip()})
+        return
+    out({"text": "offline", "alt": "disconnected", "class": "disconnected", "tooltip": "no connection"})
+
+def volume(args):
+    try:
+        o = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, timeout=2).stdout
+        m = re.search(r"([\d.]+)", o); v = round(float(m.group(1)) * 100)
+        muted = "MUTED" in o
+        out({"text": "muted" if muted else f"{v}", "volume": v, "percentage": v, "alt": "muted" if muted else "default",
+             "class": "muted" if muted else "", "tooltip": f"volume {v}%"})
+    except Exception:
+        out({"text": "", "tooltip": "no audio", "class": "unavailable"})
+
+MODULES = {"clock": clock, "cpu": cpu, "memory": memory, "disk": disk, "temperature": temperature,
+           "battery": battery, "load": load, "uptime": uptime, "backlight": backlight,
+           "network": network, "volume": volume}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in MODULES:
+        print(__doc__.strip(), file=sys.stderr); sys.exit(2)
+    MODULES[sys.argv[1]](sys.argv[2:])

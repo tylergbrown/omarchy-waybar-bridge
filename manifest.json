@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "id": "tb.waybar-bridge",
+  "name": "Waybar Bridge",
+  "version": "0.1.0",
+  "author": "Tb",
+  "license": "MIT",
+  "description": "Bring your Waybar modules to the Omarchy 4 bar: a Waybar-compatible module runner plus a converter for existing Waybar configs.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Widget.qml" },
+  "barWidget": {
+    "displayName": "Waybar module",
+    "description": "Runs a Waybar-style module: custom scripts, JSON output, format strings, format-icons, states, alt formats, click/scroll actions and signals.",
+    "category": "System",
+    "allowMultiple": true,
+    "defaultSection": "right",
+    "defaults": {
+      "name": "waybar",
+      "command": "",
+      "interval": 5,
+      "returnType": "",
+      "format": "{}",
+      "formatAlt": "",
+      "tooltip": true,
+      "tooltipFormat": "",
+      "maxLength": 0,
+      "hideEmpty": true,
+      "signal": 0
+    },
+    "schema": [
+      { "key": "name", "type": "string", "label": "Module name", "description": "Waybar module name, e.g. custom/vpn. Used in tooltips and by waybar-bridge." },
+      { "key": "command", "type": "string", "label": "Command", "description": "Shell command whose output is shown (Waybar exec)." },
+      { "key": "interval", "type": "integer", "label": "Interval (seconds)", "description": "0 = run once; -1 = continuous (one line per update).", "min": -1, "max": 86400, "step": 1 },
+      { "key": "returnType", "type": "string", "label": "Return type", "description": "json for Waybar JSON output, empty for plain text." },
+      { "key": "format", "type": "string", "label": "Format", "description": "Waybar format string: {}, {text}, {icon}, {percentage}, {alt} or any JSON key." },
+      { "key": "formatAlt", "type": "string", "label": "Alt format", "description": "Shown after a left click toggles it (Waybar format-alt)." },
+      { "key": "tooltip", "type": "boolean", "label": "Show tooltip" },
+      { "key": "tooltipFormat", "type": "string", "label": "Tooltip format" },
+      { "key": "maxLength", "type": "integer", "label": "Max length", "min": 0, "max": 500, "step": 1 },
+      { "key": "hideEmpty", "type": "boolean", "label": "Hide when empty" },
+      { "key": "signal", "type": "integer", "label": "Signal", "description": "Refresh when `waybar-bridge signal N` runs (replaces pkill -RTMIN+N waybar).", "min": 0, "max": 64, "step": 1 }
+    ]
+  }
+}

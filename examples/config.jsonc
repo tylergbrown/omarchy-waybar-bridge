@@ -1,0 +1,44 @@
+// Sample Waybar config used to test Waybar Bridge. Typical of an Omarchy 3.x
+// setup: workspaces + custom scripts on the left, clock in the middle,
+// system stats on the right.
+{
+  "layer": "top",
+  "position": "top",
+  "modules-left": ["hyprland/workspaces", "custom/pomodoro"],
+  "modules-center": ["clock"],
+  "modules-right": ["group/stats", "custom/updates", "custom/hello", "tray"],
+
+  "group/stats": { "orientation": "horizontal", "modules": ["cpu", "memory", "disk"] },
+
+  "clock": {
+    "format": "󰥔 {:%a %H:%M}",
+    "format-alt": "{:%Y-%m-%d}",
+    "tooltip-format": "<tt><small>{calendar}</small></tt>",
+  },
+  "cpu": { "interval": 5, "format": "󰍛 {usage}%", "states": { "warning": 70, "critical": 90 }, },
+  "memory": { "interval": 10, "format": "󰘚 {}%", "tooltip-format": "{used} GiB used" },
+  "disk": { "interval": 60, "format": "󰋊 {percentage_used}%", "path": "/" },
+
+  // JSON-returning script with format-icons keyed by "alt" and signal refresh
+  "custom/pomodoro": {
+    "exec": "~/.config/waybar/scripts/pomodoro.sh",
+    "return-type": "json",
+    "interval": 1,
+    "format": "{icon} {}",
+    "format-icons": { "work": "󰔟", "break": "󰅶", "idle": "󱎫" },
+    "on-click": "~/.config/waybar/scripts/pomodoro.sh toggle && pkill -RTMIN+8 waybar",
+    "signal": 8
+  },
+  // Plain-text script, percentage-driven icon list
+  "custom/updates": {
+    "exec": "~/.config/waybar/scripts/updates.sh",
+    "return-type": "json",
+    "interval": 30,
+    "format": "{icon} {}",
+    "format-icons": ["󰏗", "󰏖", "󰚰"],
+    "tooltip-format": "{text} updates waiting",
+    "on-click": "notify-send 'Waybar Bridge' 'updates clicked'"
+  },
+  // Static label, no exec
+  "custom/hello": { "format": "Waybar Bridge", "tooltip": false }
+}
