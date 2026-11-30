@@ -3,6 +3,14 @@
 // Mirrors Waybar's custom-module semantics closely enough that existing
 // scripts and format strings keep working unchanged.
 
+// QML hands JSON arrays from shell.json over as array-like objects for which
+// Array.isArray() is false; normalise them before use.
+function asArray(v) {
+  if (Array.isArray(v)) return v
+  if (v && typeof v === "object" && typeof v.length === "number") return Array.prototype.slice.call(v)
+  return null
+}
+
 function parseOutput(raw, returnType) {
   var text = String(raw === undefined || raw === null ? "" : raw).replace(/\s+$/, "")
   if (!text) return { text: "" }
@@ -30,7 +38,8 @@ function parseOutput(raw, returnType) {
 function classList(data) {
   var c = data ? data["class"] : undefined
   if (c === undefined || c === null || c === "") return []
-  if (Array.isArray(c)) return c.map(String)
+  var arr = asArray(c)
+  if (arr) return arr.map(String)
   return String(c).split(/\s+/).filter(function(x) { return x !== "" })
 }
 
@@ -50,7 +59,9 @@ function stateFor(percentage, states) {
 function pickIcon(icons, data, state) {
   if (icons === undefined || icons === null) return ""
   if (typeof icons === "string") return icons
-  if (Array.isArray(icons)) {
+  var list = asArray(icons)
+  if (list) {
+    icons = list
     if (icons.length === 0) return ""
     var p = Number(data && data.percentage)
     if (isNaN(p)) return String(icons[icons.length - 1])
@@ -68,7 +79,7 @@ function pickIcon(icons, data, state) {
     for (var i = 0; i < keys.length; i++) {
       var hit = icons[keys[i]]
       if (hit === undefined) continue
-      if (Array.isArray(hit)) return pickIcon(hit, data, state)
+      if (asArray(hit)) return pickIcon(asArray(hit), data, state)
       return String(hit)
     }
   }
@@ -129,9 +140,9 @@ function render(data, settings, showAlt) {
   }
   var classes = classList(data)
   if (state) classes.push(state)
-  var hot = settings.activeClasses || ["active", "critical", "urgent", "warning"]
+  var hot = asArray(settings.activeClasses) || ["active", "critical", "urgent", "warning"]
   var active = classes.some(function(c) { return hot.indexOf(c) !== -1 })
   return { text: text, tooltip: tooltip, active: active, state: state, classes: classes }
 }
 
-if (typeof module !== "undefined") module.exports = { parseOutput: parseOutput, classList: classList, stateFor: stateFor, pickIcon: pickIcon, formatString: formatString, clampLength: clampLength, render: render }
+if (typeof module !== "undefined") module.exports = { asArray: asArray, parseOutput: parseOutput, classList: classList, stateFor: stateFor, pickIcon: pickIcon, formatString: formatString, clampLength: clampLength, render: render }

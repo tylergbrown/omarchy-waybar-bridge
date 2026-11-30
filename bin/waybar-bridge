@@ -206,7 +206,15 @@ def expand_modules(bar, names):
             out.append(n)
     return out
 
-def plan(bar, native=False, center="centerEnd", only=None):
+def bar_has_center_edges():
+    """Omarchy 4.0.x bars have one 'center' list around centerAnchor; newer
+    bars add centerBegin/centerEnd. Detect which one is installed."""
+    root = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy"))
+    try: return "centerEnd" in (root / "shell" / "plugins" / "bar" / "Bar.qml").read_text()
+    except Exception: return False
+
+def plan(bar, native=False, center="auto", only=None):
+    if center == "auto": center = "centerEnd" if bar_has_center_edges() else "center"
     rows = []
     for wsec, osec in (("modules-left", "left"), ("modules-center", center), ("modules-right", "right")):
         for name in expand_modules(bar, bar.get(wsec, [])):
@@ -393,7 +401,8 @@ def main():
     def common(p):
         p.add_argument("--config"); p.add_argument("--bar", type=int, default=0)
         p.add_argument("--native", action="store_true", help="prefer Omarchy's own widgets for clock, network, audio, battery")
-        p.add_argument("--center", default="centerEnd", choices=["centerBegin", "center", "centerEnd"])
+        p.add_argument("--center", default="auto", choices=["auto", "centerBegin", "center", "centerEnd"],
+                       help="where modules-center go; auto = centerEnd on bars that have it, else after the clock in center")
     p = sp.add_parser("scan"); common(p); p.set_defaults(f=cmd_scan)
     p = sp.add_parser("convert"); common(p); p.add_argument("--only"); p.add_argument("--dry-run", action="store_true"); p.add_argument("--yes", "-y", action="store_true"); p.set_defaults(f=cmd_convert)
     p = sp.add_parser("list"); p.set_defaults(f=cmd_list)

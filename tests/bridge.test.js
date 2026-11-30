@@ -46,4 +46,8 @@ t("tooltip format and tooltip:false", () => {
   assert.strictEqual(B.render({ text: "3" }, { tooltipFormat: "{text} updates" }).tooltip, "3 updates")
   assert.strictEqual(B.render({ text: "3", tooltip: "x" }, { tooltip: false }).tooltip, "")
 })
+t("array-like icon lists (as QML delivers them)", () => {
+  const like = { 0: "a", 1: "b", 2: "c", length: 3 }
+  assert.strictEqual(B.pickIcon(like, { percentage: 100 }), "c")
+})
 console.log(`${n} passed`)
