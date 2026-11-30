@@ -111,13 +111,20 @@ WidgetButton {
   }
   Timer { id: restartStream; interval: Math.max(1, Number(root.setting("restartInterval", 5))) * 1000; onTriggered: streamProc.running = root.continuous && root.cmd !== "" }
 
+  // "alignInterval": true (set for converted clocks) fires on whole interval
+  // boundaries, so a 60 s clock flips with the minute like Waybar's does.
+  readonly property bool aligned: setting("alignInterval", false) === true
+  function nextDelay() {
+    var ms = Math.max(1, intervalSec) * 1000
+    return aligned ? ms - (Date.now() % ms) + 50 : ms
+  }
   Timer {
     id: poll
-    interval: Math.max(1, root.intervalSec) * 1000
+    interval: root.nextDelay()
     running: root.cmd !== "" && !root.continuous && root.intervalSec > 0
     repeat: true
     triggeredOnStart: true
-    onTriggered: root.refresh()
+    onTriggered: { root.refresh(); if (root.aligned) interval = root.nextDelay() }
   }
   Timer { id: refreshSoon; interval: 150; onTriggered: root.refresh() }
   Component.onCompleted: if (intervalSec === 0) refreshSoon.restart()

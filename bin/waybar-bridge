@@ -161,6 +161,7 @@ def convert_module(name, cfg, native=False):
                 args += ["--alt", asf]
                 e["formatAlt"] = afmt.replace("{}", "{alt_text}")
             if cfg.get("timezone"): args += ["--tz", cfg["timezone"]]
+            e["alignInterval"] = True
             if "tooltip-format" in cfg: notes.append("clock tooltip-format (calendar markup) replaced by a plain date tooltip")
         elif mtype == "disk" and cfg.get("path"): args.append(cfg["path"])
         elif mtype == "temperature":
