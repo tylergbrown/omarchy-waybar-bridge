@@ -338,12 +338,12 @@ def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "module"
 
 def cmd_export(a):
+    if a.prefix.lower().startswith("omarchy"): sys.exit("waybar-bridge: the omarchy. id prefix is reserved")
     path = find_config(a.config); bar = load_bar(path, a.bar)
     if a.module not in bar and a.module.split("#")[0] not in BUILTIN:
         sys.exit(f"waybar-bridge: module {a.module} is not defined in {tilde(path)}")
     entry, how, notes = convert_module(a.module, bar.get(a.module, {}))
     if how != "bridge": sys.exit(f"waybar-bridge: {a.module} maps to {how} ({'; '.join(notes)}); nothing to export")
-    if a.prefix.startswith("omarchy"): sys.exit("waybar-bridge: the omarchy. id prefix is reserved")
     pid = f"{a.prefix}.{slug(a.module.replace('custom/', ''))}"
     out = Path(a.out or f"./{pid}").expanduser()
     if out.exists() and any(out.iterdir()): sys.exit(f"waybar-bridge: {out} exists and is not empty")
