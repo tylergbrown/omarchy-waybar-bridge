@@ -137,10 +137,10 @@ Clicks:
 The classes `active`, `critical`, `urgent` and `warning` (or `activeClasses`) use the theme's urgent color.
 Extra settings are `fontSize`, `horizontalMargin` and `alignInterval`.
 
-You can also add one by hand without the converter:
+You can also add one by hand without the converter (this path was not tested in the VM for 0.1.0; the converter path was):
 ```bash
 omarchy plugin enable tb.waybar-bridge
-omarchy bar set tb.waybar-bridge command '~/bin/vpn-status' 
+omarchy bar set tb.waybar-bridge command '~/bin/vpn-status'
 ```
 Note: the setting is `command`, **not** `exec`. A bar entry with an `exec` key is taken over by Omarchy's
 built-in custom-command module.
