@@ -3,7 +3,7 @@
   "id": "tb.waybar-bridge",
   "name": "Waybar Bridge",
   "version": "0.1.0",
-  "author": "Tb",
+  "author": "Tyler Brown",
   "license": "MIT",
   "description": "Bring your Waybar modules to the Omarchy 4 bar: a Waybar-compatible module runner plus a converter for existing Waybar configs.",
   "kinds": ["bar-widget"],
